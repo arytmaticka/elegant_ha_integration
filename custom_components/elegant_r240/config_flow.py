@@ -66,6 +66,18 @@ def _text_value(value: Any) -> str:
     return str(value).strip()
 
 
+def _zeroconfig_identity(info: Any) -> tuple[str, str]:
+    """Read both the flat API and the firmware 217+ response."""
+    if not isinstance(info, dict) or info.get("err"):
+        return "", ""
+    data = info.get("results", info)
+    if not isinstance(data, dict):
+        return "", ""
+    return _text_value(data.get("id")), _text_value(
+        data.get("serial_number") or data.get("sn")
+    )
+
+
 def _last_four_chars(value: Any) -> str:
     """Return the last four characters from a serial-like value."""
     return _text_value(value)[-4:]
@@ -123,6 +135,9 @@ class ElegantConfigFlow(ConfigFlow, domain=DOMAIN):
 
         device_id = _text_value(properties.get("id"))
         serial = _text_value(properties.get("sn"))
+        # Elegant firmware advertises the decimal serial as the TXT id.
+        if not serial and device_id.isdecimal():
+            serial = device_id
 
         if not device_id or not serial:
             _LOGGER.debug(
@@ -136,9 +151,9 @@ class ElegantConfigFlow(ConfigFlow, domain=DOMAIN):
                     timeout=aiohttp.ClientTimeout(total=ZEROCONF_API_TIMEOUT),
                 ) as resp:
                     resp.raise_for_status()
-                    info = await resp.json()
-                    device_id = device_id or _text_value(info.get("id"))
-                    serial = serial or _text_value(info.get("sn"))
+                    api_id, api_serial = _zeroconfig_identity(await resp.json())
+                    device_id = device_id or api_id
+                    serial = serial or api_serial
             except (aiohttp.ClientError, TimeoutError, ValueError) as err:
                 _LOGGER.debug(
                     "Failed to fetch Zeroconf details from %s%s: %s",
@@ -218,8 +233,13 @@ class ElegantConfigFlow(ConfigFlow, domain=DOMAIN):
                 mac = _text_value(settings.get("mac")).replace(":", "").lower()
                 sn = settings.get("sn", "")
 
-                # Use MAC as unique ID
-                await self.async_set_unique_id(mac)
+                # Match mDNS for new entries, preserving legacy MAC entries.
+                serial = _text_value(sn)
+                existing = {entry.unique_id for entry in self._async_current_entries()}
+                use_serial = (
+                    serial.isdecimal() and bool(serial.strip("0")) and mac not in existing
+                )
+                await self.async_set_unique_id(serial if use_serial else mac)
                 self._abort_if_unique_id_configured()
 
                 title = _controller_label(sn, default=f"Elegant {host}")

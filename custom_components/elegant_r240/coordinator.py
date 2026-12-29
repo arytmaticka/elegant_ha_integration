@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import time
 from datetime import datetime
 from typing import Any, Callable
@@ -102,7 +103,7 @@ class ElegantApiClient:
             self._connected = True
             # Start from high offset to avoid ID collision with other WS clients
             # (browser sessions broadcast their messages with their own IDs)
-            self._message_id = int(time.time()) % 100000 * 100
+            self._message_id = random.randrange(100_000, 10_000_000)
             self._pending.clear()
             self._listener_task = asyncio.create_task(self._listener())
             _LOGGER.debug("Connected to Elegant controller at %s", self.ws_url)
@@ -219,13 +220,19 @@ class ElegantApiClient:
     @callback
     def _dispatch(self, msg: dict) -> None:
         """Dispatch an incoming message to the right handler."""
-        if "id" in msg and "response" in msg:
+        if "id" in msg and ("response" in msg or msg.get("err")):
             # This is a response to a request we sent
             msg_id = msg["id"]
             if msg_id in self._pending:
                 future = self._pending.pop(msg_id)
                 if not future.done():
-                    future.set_result(msg["response"])
+                    if msg.get("err"):
+                        code = msg["err"]
+                        if not isinstance(code, str) or not code.isidentifier() or len(code) > 64:
+                            code = "UNKNOWN_ERROR"
+                        future.set_exception(ConnectionError(f"Elegant WebSocket: {code}"))
+                    else:
+                        future.set_result(msg["response"])
                 return
 
         # Push event (no id, or event without matching pending)
@@ -240,15 +247,30 @@ class ElegantApiClient:
 
     async def get_user_settings(self) -> dict:
         """Get user settings (MAC, IP, etc.)."""
-        msg_id = self._next_id()
-        return await self._send(
-            {"id": msg_id, "event": "get_user_settings", "data": {}}
-        )
+        for attempt in range(2):
+            settings = await self._send(
+                {"id": self._next_id(), "event": "get_user_settings", "data": {}}
+            )
+            if not isinstance(settings, bool) or attempt:
+                break
+            _LOGGER.debug("get_user_settings returned %s, retrying once", settings)
+            await asyncio.sleep(0.25)
+        if not isinstance(settings, dict):
+            raise ConnectionError(
+                f"Expected an object from get_user_settings, got {type(settings).__name__}"
+            )
+        mac = settings.get("mac")
+        if not isinstance(mac, str) or not mac.replace(":", "").strip():
+            raise ConnectionError("Missing MAC in get_user_settings")
+        return settings
 
     async def get_config(self) -> dict:
         """Get full configuration with all zone states."""
         msg_id = self._next_id()
-        return await self._send({"id": msg_id, "event": "get_config"})
+        config = await self._send({"id": msg_id, "event": "get_config"})
+        if not isinstance(config, dict) or not isinstance(config.get("sections_config"), list):
+            raise ConnectionError("Invalid get_config response")
+        return config
 
     async def set_time(self, tz_name: str | None = None) -> bool:
         """Set current time on the controller.
