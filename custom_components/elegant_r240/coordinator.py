@@ -39,6 +39,10 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+class ElegantAuthError(ConnectionError):
+    """Controller requires a PIN or rejected the supplied PIN."""
+
+
 class ElegantApiClient:
     """WebSocket API client for Elegant LED Controller."""
 
@@ -230,7 +234,12 @@ class ElegantApiClient:
                         code = msg["err"]
                         if not isinstance(code, str) or not code.isidentifier() or len(code) > 64:
                             code = "UNKNOWN_ERROR"
-                        future.set_exception(ConnectionError(f"Elegant WebSocket: {code}"))
+                        error = (
+                            ElegantAuthError
+                            if code in ("UNAUTHORIZED", "INVALID_PIN")
+                            else ConnectionError
+                        )
+                        future.set_exception(error(f"Elegant WebSocket: {code}"))
                     else:
                         future.set_result(msg["response"])
                 return
@@ -244,6 +253,20 @@ class ElegantApiClient:
                     _LOGGER.exception("Error in push handler")
 
     # --- Public API methods ---
+
+    async def session_settings(self, pin: str | None = None) -> dict:
+        """Only send a stored PIN when this socket requires authentication."""
+        try:
+            return await self.get_user_settings()
+        except ElegantAuthError:
+            if not pin:
+                raise
+        accepted = await self._send(
+            {"id": self._next_id(), "event": "authenticate_pin", "data": pin}
+        )
+        if accepted is not True:
+            raise ElegantAuthError("PIN rejected")
+        return await self.get_user_settings()
 
     async def get_user_settings(self) -> dict:
         """Get user settings (MAC, IP, etc.)."""
@@ -440,6 +463,9 @@ class ElegantCoordinator(DataUpdateCoordinator):
         time_sync_threshold: int = 5,
         poll_interval: int = DEFAULT_POLL_INTERVAL,
         external_change_debounce: float = DEFAULT_EXTERNAL_CHANGE_DEBOUNCE,
+        *,
+        pin: str | None = None,
+        on_auth_error: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -448,6 +474,8 @@ class ElegantCoordinator(DataUpdateCoordinator):
             name=DOMAIN,
         )
         self.api = ElegantApiClient(hass, host)
+        self._pin = pin
+        self._on_auth_error = on_auth_error
         self.api.register_push_handler(self._handle_push_event)
         self.api.set_connection_lost_callback(self._on_connection_lost)
         self._host = host
@@ -461,10 +489,16 @@ class ElegantCoordinator(DataUpdateCoordinator):
         self._interval_data: dict = {}
         self._mac: str = ""
         self._shutting_down = False
+        self._session_ready = False
         self._wifi_rssi: int | None = None
         self.time_sync_threshold: int = time_sync_threshold
         self.poll_interval: int = poll_interval
         self.external_change_debounce: float = external_change_debounce
+
+    @property
+    def session_ready(self) -> bool:
+        """A socket alone is not enough until authentication and sync finish."""
+        return self._session_ready and self.api.connected
 
     @property
     def mac(self) -> str:
@@ -530,8 +564,15 @@ class ElegantCoordinator(DataUpdateCoordinator):
         if self._shutting_down:
             return
         _LOGGER.warning("Connection to Elegant controller lost")
-        # Cancel ping loop — reconnect will restart it
-        if self._ping_task and not self._ping_task.done():
+        if self._session_ready:
+            self._session_ready = False
+            self.async_update_listeners()
+        # A failed ping can report the same loss as the socket listener.
+        if (
+            self._ping_task
+            and self._ping_task is not asyncio.current_task()
+            and not self._ping_task.done()
+        ):
             self._ping_task.cancel()
         # Cancel poll loop — reconnect will restart it
         if self._poll_task and not self._poll_task.done():
@@ -546,7 +587,7 @@ class ElegantCoordinator(DataUpdateCoordinator):
 
     async def _initialize_session(self) -> None:
         """Run initial handshake: get_user_settings, get_config, set_time."""
-        self._user_settings = await self.api.get_user_settings()
+        self._user_settings = await self.api.session_settings(self._pin)
         self._mac = self._user_settings.get("mac", "").replace(":", "").lower()
         _LOGGER.info(
             "Connected to Elegant controller MAC=%s IP=%s",
@@ -596,7 +637,8 @@ class ElegantCoordinator(DataUpdateCoordinator):
         await self.api.set_time(self.hass.config.time_zone)
         
         # _LOGGER.warning("Zones %r", self._zones)
-        # Update coordinator data
+        # Only expose controls after the entire handshake succeeds.
+        self._session_ready = True
         self.async_set_updated_data({"zones": self._zones})
 
     def _infer_color_saturation(self, idx: int) -> None:
@@ -826,10 +868,7 @@ class ElegantCoordinator(DataUpdateCoordinator):
                     await self.api.ping()
                 except (ConnectionError, asyncio.TimeoutError):
                     _LOGGER.warning("Ping failed, connection may be lost")
-                    if not self._shutting_down:
-                        self._reconnect_task = asyncio.create_task(
-                            self._reconnect()
-                        )
+                    self._on_connection_lost()
                     return
         except asyncio.CancelledError:
             return
@@ -854,6 +893,11 @@ class ElegantCoordinator(DataUpdateCoordinator):
                 # Restart poll loop
                 self._start_poll_loop()
                 _LOGGER.info("Reconnected successfully")
+                return
+            except ElegantAuthError:
+                await self.api.disconnect()
+                if self._on_auth_error:
+                    self._on_auth_error()
                 return
             except (ConnectionError, asyncio.TimeoutError, OSError) as err:
                 _LOGGER.warning("Reconnect failed: %s", err)

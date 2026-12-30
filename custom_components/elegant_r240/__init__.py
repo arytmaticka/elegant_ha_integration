@@ -6,15 +6,17 @@ import logging
 
 import voluptuous as vol
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, Platform
-from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 
 from .const import (
     ATTR_ZONE_INDEX,
     CONF_DEBOUNCE_ENABLED,
     CONF_EXTERNAL_CHANGE_DEBOUNCE,
+    CONF_PIN,
     CONF_POLL_ENABLED,
     CONF_POLL_INTERVAL,
     CONF_TIME_SYNC_ENABLED,
@@ -35,7 +37,7 @@ from .const import (
     MAX_ZONES,
     SERVICE_RESET_ZONE_DEFAULTS,
 )
-from .coordinator import ElegantCoordinator
+from .coordinator import ElegantAuthError, ElegantCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -71,22 +73,58 @@ def _effective_options(options: dict) -> tuple[int, int, float]:
     return time_sync, poll, debounce
 
 
+@callback
+def _notify_pin_required(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Direct users to the existing HA repair without exposing credentials."""
+    if hass.config.language == "pl":
+        title = f"{entry.title} — wymagany PIN"
+        message = (
+            "Sterowanie jest niedostępne. Otwórz [Naprawy](/config/repairs), "
+            "wybierz ten sterownik i wpisz aktualny PIN."
+        )
+    else:
+        title = f"{entry.title} — PIN required"
+        message = (
+            "Controls are unavailable. Open [Repairs](/config/repairs), "
+            "select this controller and enter its current PIN."
+        )
+    persistent_notification.async_create(
+        hass, message, title=title, notification_id=f"{DOMAIN}_pin_{entry.entry_id}"
+    )
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clear a pending prompt if the user removes the controller."""
+    persistent_notification.async_dismiss(hass, f"{DOMAIN}_pin_{entry.entry_id}")
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Elegant LED Controller from a config entry."""
     host = entry.data[CONF_HOST]
     time_sync, poll, debounce = _effective_options(entry.options)
 
+    @callback
+    def request_pin() -> None:
+        entry.async_start_reauth(hass)
+        _notify_pin_required(hass, entry)
+
     coordinator = ElegantCoordinator(
-        hass, host, time_sync, poll, debounce
+        hass, host, time_sync, poll, debounce,
+        pin=entry.data.get(CONF_PIN),
+        on_auth_error=request_pin,
     )
 
     try:
         await coordinator.async_setup()
+    except ElegantAuthError as err:
+        _notify_pin_required(hass, entry)
+        raise ConfigEntryAuthFailed("Controller PIN required") from err
     except (ConnectionError, TimeoutError) as err:
         raise ConfigEntryNotReady(
             f"Failed to connect to Elegant controller at {host}"
         ) from err
 
+    persistent_notification.async_dismiss(hass, f"{DOMAIN}_pin_{entry.entry_id}")
     hass.data.setdefault(DOMAIN, {})
     hass.data[DOMAIN][entry.entry_id] = coordinator
 

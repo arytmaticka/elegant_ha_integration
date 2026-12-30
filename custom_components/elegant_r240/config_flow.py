@@ -21,12 +21,16 @@ from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
 )
 
 from .const import (
+    CONF_PIN,
     CONF_DEBOUNCE_ENABLED,
     CONF_EXTERNAL_CHANGE_DEBOUNCE,
     CONF_POLL_ENABLED,
@@ -49,7 +53,7 @@ from .const import (
     MIN_POLL_INTERVAL,
     MIN_TIME_SYNC_THRESHOLD,
 )
-from .coordinator import ElegantApiClient
+from .coordinator import ElegantApiClient, ElegantAuthError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -111,6 +115,7 @@ class ElegantConfigFlow(ConfigFlow, domain=DOMAIN):
         self._port: int | None = None
         self._name: str = ""
         self._device_id: str = ""
+        self._reauth_entry: ConfigEntry | None = None
 
     @staticmethod
     @callback
@@ -199,10 +204,7 @@ class ElegantConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Confirm zeroconf discovery."""
         if user_input is not None:
-            return self.async_create_entry(
-                title=self._name,
-                data={CONF_HOST: self._host, CONF_PORT: self._port},
-            )
+            return await self._validate_controller("zeroconf_confirm")
 
         self._set_confirm_only()
         return self.async_show_form(
@@ -217,44 +219,88 @@ class ElegantConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle the initial step."""
-        errors: dict[str, str] = {}
-
         if user_input is not None:
-            host = user_input[CONF_HOST]
-            client = ElegantApiClient(self.hass, host)
+            self._host = user_input[CONF_HOST]
+            return await self._validate_controller("user")
+        return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA)
 
-            try:
-                await client.connect()
-                settings = await client.get_user_settings()
-            except (ConnectionError, TimeoutError, OSError) as err:
-                _LOGGER.error("Failed to connect to %s: %s", host, err)
-                errors["base"] = "cannot_connect"
-            else:
-                mac = _text_value(settings.get("mac")).replace(":", "").lower()
-                sn = settings.get("sn", "")
+    async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
+        """Request a replacement PIN without deleting the existing entry."""
+        self._reauth_entry = self._get_reauth_entry()
+        self._host = self._reauth_entry.data[CONF_HOST]
+        self.context["title_placeholders"] = {"name": self._reauth_entry.title}
+        return await self.async_step_pin()
 
-                # Match mDNS for new entries, preserving legacy MAC entries.
-                serial = _text_value(sn)
-                existing = {entry.unique_id for entry in self._async_current_entries()}
-                use_serial = (
-                    serial.isdecimal() and bool(serial.strip("0")) and mac not in existing
-                )
-                await self.async_set_unique_id(serial if use_serial else mac)
-                self._abort_if_unique_id_configured()
+    async def async_step_pin(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Keep leading zeroes and never prefill a rejected PIN."""
+        if user_input is None:
+            return self._pin_form()
+        pin = user_input.get(CONF_PIN)
+        if not (isinstance(pin, str) and len(pin) == 4 and pin.isascii() and pin.isdigit()):
+            return self._pin_form("invalid_pin_format")
+        return await self._validate_controller("pin", pin)
 
-                title = _controller_label(sn, default=f"Elegant {host}")
-
-                return self.async_create_entry(
-                    title=title,
-                    data={CONF_HOST: host},
-                )
-            finally:
-                await client.disconnect()
-
+    def _pin_form(self, error: str | None = None) -> ConfigFlowResult:
         return self.async_show_form(
-            step_id="user",
-            data_schema=STEP_USER_DATA_SCHEMA,
-            errors=errors,
+            step_id="pin",
+            data_schema=vol.Schema({
+                vol.Required(CONF_PIN): TextSelector(
+                    TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                )
+            }),
+            description_placeholders={"host": self._host},
+            errors={"base": error} if error else {},
+        )
+
+    async def _validate_controller(
+        self, step: str, pin: str | None = None
+    ) -> ConfigFlowResult:
+        client = ElegantApiClient(self.hass, self._host)
+        try:
+            await client.connect()
+            settings = await client.session_settings(pin)
+        except ElegantAuthError:
+            return self._pin_form("invalid_pin" if pin else None)
+        except (ConnectionError, TimeoutError, OSError) as err:
+            _LOGGER.warning("Cannot connect to %s: %s", self._host, err)
+            if step == "pin":
+                return self._pin_form("cannot_connect")
+            if step == "zeroconf_confirm":
+                return self.async_abort(reason="cannot_connect")
+            return self.async_show_form(
+                step_id="user", data_schema=STEP_USER_DATA_SCHEMA,
+                errors={"base": "cannot_connect"},
+            )
+        finally:
+            await client.disconnect()
+
+        mac = _text_value(settings["mac"]).replace(":", "").lower()
+        serial = _text_value(settings.get("sn"))
+        if self._reauth_entry is not None:
+            entry = self._reauth_entry
+            if entry.unique_id and entry.unique_id not in (serial, mac):
+                return self.async_abort(reason="wrong_device")
+            return self.async_update_reload_and_abort(
+                entry, data_updates={CONF_PIN: pin}, reason="reauth_successful"
+            )
+
+        data: dict[str, Any] = {CONF_HOST: self._host}
+        if pin:
+            data[CONF_PIN] = pin
+        if self._device_id:
+            data[CONF_PORT] = self._port
+        else:
+            existing = {entry.unique_id for entry in self._async_current_entries()}
+            use_serial = (
+                serial.isdecimal() and bool(serial.strip("0")) and mac not in existing
+            )
+            await self.async_set_unique_id(serial if use_serial else mac)
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(
+            title=self._name or _controller_label(serial, default=f"Elegant {self._host}"),
+            data=data,
         )
 
 

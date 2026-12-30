@@ -1,6 +1,7 @@
 """Constants for the Elegant LED Controller integration."""
 
 DOMAIN = "elegant_r240"
+CONF_PIN = "pin"
 
 # Default host
 DEFAULT_HOST = "elegant.lan"

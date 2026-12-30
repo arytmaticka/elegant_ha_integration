@@ -2,6 +2,13 @@
   "config": {
     "flow_title": "{name}",
     "step": {
+      "pin": {
+        "title": "Authenticate Elegant controller",
+        "description": "Controller {host} requires authentication. Enter the four-digit PIN used in its control panel.",
+        "data": {
+          "pin": "PIN"
+        }
+      },
       "user": {
         "title": "Connect to Elegant LED Controller",
         "description": "Enter the IP address of your Elegant LED controller.",
@@ -15,10 +22,14 @@
       }
     },
     "error": {
+      "invalid_pin": "The controller rejected the PIN. Try again.",
+      "invalid_pin_format": "Enter exactly four digits.",
       "cannot_connect": "Failed to connect to the controller. Check the IP address and ensure the device is powered on.",
       "invalid_host": "Invalid host address"
     },
     "abort": {
+      "wrong_device": "A different controller responded at this address.",
+      "reauth_successful": "PIN updated successfully.",
       "already_configured": "This controller is already configured.",
       "cannot_connect": "Failed to connect"
     }

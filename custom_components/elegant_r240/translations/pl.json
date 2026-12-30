@@ -2,6 +2,13 @@
   "config": {
     "flow_title": "{name}",
     "step": {
+      "pin": {
+        "title": "Autoryzacja sterownika Elegant",
+        "description": "Sterownik {host} wymaga autoryzacji. Wpisz czterocyfrowy PIN panelu sterownika.",
+        "data": {
+          "pin": "PIN"
+        }
+      },
       "user": {
         "title": "Połączenie ze sterownikiem Elegant LED",
         "description": "Podaj adres IP sterownika Elegant LED.",
@@ -15,9 +22,14 @@
       }
     },
     "error": {
+      "invalid_pin": "Sterownik odrzucił PIN. Spróbuj ponownie.",
+      "invalid_pin_format": "Wpisz dokładnie cztery cyfry.",
       "cannot_connect": "Nie udało się połączyć ze sterownikiem. Sprawdź adres IP i upewnij się, że urządzenie jest włączone."
     },
     "abort": {
+      "wrong_device": "Pod tym adresem odpowiada inny sterownik.",
+      "reauth_successful": "PIN został zaktualizowany.",
+      "cannot_connect": "Nie udało się połączyć ze sterownikiem.",
       "already_configured": "Ten sterownik jest już skonfigurowany."
     }
   },

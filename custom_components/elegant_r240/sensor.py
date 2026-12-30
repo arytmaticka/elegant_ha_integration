@@ -74,6 +74,11 @@ class _ElegantDiagnosticSensor(CoordinatorEntity[ElegantCoordinator], SensorEnti
         super().__init__(coordinator)
         self._attr_device_info = _hub_device_info(coordinator)
 
+    @property
+    def available(self) -> bool:
+        """Avoid displaying stale telemetry while the session is offline."""
+        return self.coordinator.session_ready and super().available
+
     @callback
     def _handle_coordinator_update(self) -> None:
         self.async_write_ha_state()

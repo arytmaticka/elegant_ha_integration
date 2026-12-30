@@ -227,6 +227,11 @@ class ElegantLight(CoordinatorEntity, LightEntity):
             self._attr_entity_registry_enabled_default = False
 
     @property
+    def available(self) -> bool:
+        """Disable controls while disconnected or waiting for the PIN."""
+        return self.coordinator.session_ready and super().available
+
+    @property
     def _zone(self) -> dict:
         """Return current zone data from coordinator."""
         if self.coordinator.zones and self._idx < len(self.coordinator.zones):
